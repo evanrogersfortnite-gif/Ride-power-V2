@@ -25,6 +25,12 @@ object Geo {
         return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
     }
 
+    /** Point [m] metres from a along [bearingDeg] (flat approximation, fine for short hops). */
+    fun offset(lat: Double, lon: Double, bearingDeg: Double, m: Double): Pair<Double, Double> {
+        val b = Math.toRadians(bearingDeg)
+        return Pair(lat + m * cos(b) / 110540.0, lon + m * sin(b) / (111320.0 * cos(Math.toRadians(lat))))
+    }
+
     /** Signed smallest difference to - from, in (-180, 180]. Positive = clockwise (right). */
     fun angleDiff(from: Double, to: Double): Double {
         var d = (to - from) % 360.0
@@ -92,15 +98,26 @@ class NavRoute(val route: Router.Route) {
      * [along] to [maxAhead] metres ahead. Stops a bad GPS fix (or a route that passes near
      * itself) from jumping you to a different part of the route.
      */
-    fun snapNear(lat: Double, lon: Double, along: Double, maxAhead: Double): Snap {
-        var best: Snap? = null
+    fun snapNear(lat: Double, lon: Double, along: Double, maxAhead: Double, heading: Double? = null): Snap {
+        var best: Snap? = null; var bestCost = Double.MAX_VALUE
         for (i in 0 until pts.size - 1) {
             if (cum[i + 1] < along - 40) continue
             if (cum[i] > along + maxAhead) break
             val s = project(lat, lon, i)
-            if (best == null || s.offRoute < best.offRoute) best = s
+            val c = s.offRoute + headingPenalty(s.bearing, heading)
+            if (c < bestCost) { best = s; bestCost = c }
         }
         return best ?: project(lat, lon, 0)
+    }
+
+    /**
+     * Extra "distance" for a segment pointing a different way to where you're riding, so a
+     * path under/beside the road or the route passing near itself doesn't steal the arrow.
+     */
+    fun headingPenalty(segBearing: Double, heading: Double?): Double {
+        if (heading == null) return 0.0
+        val d = abs(Geo.angleDiff(heading, segBearing))
+        return when { d > 120 -> 60.0; d > 60 -> 25.0; else -> 0.0 }
     }
 
     private fun project(lat: Double, lon: Double, i: Int): Snap {

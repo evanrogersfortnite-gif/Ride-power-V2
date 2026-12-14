@@ -478,11 +478,11 @@ object Router {
     }
 
     /** idx 0 = best route, 1..3 = alternatives. Returns null if none. */
-    fun route(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double, idx: Int, profile: String): Route? {
+    fun route(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double, idx: Int, profile: String, fast: Boolean = false): Route? {
         return try {
             val url = "https://brouter.de/brouter?lonlats=$fromLon,$fromLat|$toLon,$toLat" +
                     "&profile=$profile&alternativeidx=$idx&format=geojson"
-            val body = httpGet(url)
+            val body = if (fast) httpGet(url, 5000, 9000) else httpGet(url)
             if (!body.trimStart().startsWith("{")) return null
             val feat = JSONObject(body).getJSONArray("features").getJSONObject(0)
             val props = feat.getJSONObject("properties")

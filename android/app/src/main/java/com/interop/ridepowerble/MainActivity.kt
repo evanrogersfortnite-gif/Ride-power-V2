@@ -158,6 +158,7 @@ class MainActivity : android.app.Activity(), BleManager.Listener, LocationListen
     private var planSec = 0; private var planM = 0; private var navStartRideMiles = 0.0; private var navStartPct = -1.0
     private var offRouteCount = 0
     private var lastReroute = 0L
+    @Volatile private var rerouting = false
     private val manStage = HashMap<Int, Int>()
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -1922,13 +1923,15 @@ class MainActivity : android.app.Activity(), BleManager.Listener, LocationListen
         val d = dest ?: return
         // ignore very poor GPS fixes (they cause the arrow to jump onto other roads)
         if (loc.hasAccuracy() && loc.accuracy > 45f && navAlong > 0) return
+        // direction of travel, only trusted when moving (stops a path under/beside the road grabbing the arrow)
+        val heading = if (loc.hasBearing() && loc.speed > 2.5f) loc.bearing.toDouble() else null
         // where are we on the route? Only look near our last position...
         val maxAhead = 80.0 + loc.speed * 8.0
-        var s = nr.snapNear(loc.latitude, loc.longitude, navAlong, maxAhead)
+        var s = nr.snapNear(loc.latitude, loc.longitude, navAlong, maxAhead, heading)
         if (s.offRoute > 35) {
-            // ...unless it's consistently somewhere else on the route (e.g. GPS caught up, shortcut)
+            // ...unless it's consistently somewhere else on the route, going the same way (GPS caught up, shortcut)
             val g = nr.snap(loc.latitude, loc.longitude, navSeg)
-            if (g.offRoute < 25 && abs(g.along - navAlong) > 40) {
+            if (g.offRoute < 25 && abs(g.along - navAlong) > 40 && nr.headingPenalty(g.bearing, heading) == 0.0) {
                 if (++jumpCount >= 3) { s = g; jumpCount = 0 }
             } else jumpCount = 0
         } else jumpCount = 0
@@ -1984,8 +1987,13 @@ class MainActivity : android.app.Activity(), BleManager.Listener, LocationListen
 
         if ((m.type == Maneuver.Type.ARRIVE && dm < 25) || Geo.dist(loc.latitude, loc.longitude, d.lat, d.lon) < 25) { arrive(); return }
 
-        if (s.offRoute > 45) offRouteCount++ else offRouteCount = 0
-        if (offRouteCount >= 4 && System.currentTimeMillis() - lastReroute > 25000) {
+        // off route: GPS is clearly away from the line (allowing for its accuracy), or going the wrong way along it
+        val acc = if (loc.hasAccuracy()) loc.accuracy.toDouble() else 15.0
+        val away = s.offRoute > max(40.0, acc * 1.3)
+        val wrongWay = heading != null && loc.speed > 4f && abs(Geo.angleDiff(heading, s.bearing)) > 135
+        if (away || wrongWay) offRouteCount++ else offRouteCount = 0
+        val need = if (s.offRoute > 80 && acc < 25) 1 else 2
+        if (offRouteCount >= need && !rerouting && System.currentTimeMillis() - lastReroute > 10000) {
             lastReroute = System.currentTimeMillis(); offRouteCount = 0; reroute(d)
         }
     }
@@ -2023,17 +2031,40 @@ class MainActivity : android.app.Activity(), BleManager.Listener, LocationListen
     private fun reroute(d: Router.Place) {
         val from = lastLoc ?: return
         val profile = routeProfile
+        val heading = if (from.hasBearing() && from.speed > 2.5f) from.bearing.toDouble() else null
+        rerouting = true
         speak("Rerouting")
-        exec.execute {
-            val r = Router.route(from.latitude, from.longitude, d.lat, d.lon, 0, profile)
+        // own thread with short timeouts, so it never waits behind other routing work
+        searchExec.execute {
+            var r = Router.route(from.latitude, from.longitude, d.lat, d.lon, 0, profile, fast = true)
+            // If the new route starts by turning you round (it began on a path under/beside you),
+            // start it a little further along the way you're going instead.
+            if (heading != null && r != null && startsBackwards(r, heading)) {
+                val (aLat, aLon) = Geo.offset(from.latitude, from.longitude, heading, 25.0 + from.speed * 3.0)
+                Router.route(aLat, aLon, d.lat, d.lon, 0, profile, fast = true)?.let { r = it }
+            }
+            if (r == null) r = Router.route(from.latitude, from.longitude, d.lat, d.lon, 0, profile, fast = true)
+            val nr2 = r
             runOnUiThread {
-                if (r != null && mode == Mode.NAV && dest === d) {
+                rerouting = false
+                if (nr2 == null) { lastReroute = System.currentTimeMillis() - 6000; return@runOnUiThread }   // failed: retry in ~4 s
+                val r = nr2
+                if (mode == Mode.NAV && dest === d) {
                     routes = listOf(r); sel = 0; nav = NavRoute(r); navSeg = 0; navAlong = 0.0; jumpCount = 0; manStage.clear()
                     loadStreetNames(nav!!)
                     lastLoc?.let { onNavFix(it) }
                 }
             }
         }
+    }
+
+    /** True if the route's first ~40 m heads roughly opposite to the way you're riding. */
+    private fun startsBackwards(r: Router.Route, heading: Double): Boolean {
+        val p = r.points; var i = 1; var m = 0.0
+        while (i < p.size && m < 40) { m += Geo.dist(p[i - 1].lat, p[i - 1].lon, p[i].lat, p[i].lon); i++ }
+        if (i < 2 || m < 8) return false
+        val b = Geo.bearing(p[0].lat, p[0].lon, p[i - 1].lat, p[i - 1].lon)
+        return abs(Geo.angleDiff(heading, b)) > 120
     }
 
     private fun arrive() {
